@@ -1,14 +1,18 @@
 #!/usr/bin/bash
 
-# function for removing lockfile
+FAULT_DIR="/run/ugreen-diskiomon"
+
+# function for removing lockfile and stopping children
 exit-ugreen-diskiomon() {
   if [[ -f "/var/run/ugreen-diskiomon.lock" ]]; then
-    rm "/var/run/ugreen-diskiomon.lock"
+    rm -f "/var/run/ugreen-diskiomon.lock"
   fi
-  [[ -n "$smart_check_pid" ]] && kill $smart_check_pid 2>/dev/null
-  [[ -n "$zpool_check_pid" ]] && kill $zpool_check_pid 2>/dev/null
-  [[ -n "$disk_online_check_pid" ]] && kill $disk_online_check_pid 2>/dev/null
-  [[ -n "$standby_checker_pid" ]] && kill $standby_checker_pid 2>/dev/null
+  [[ -n "$blink_mon_pid" ]] && kill "$blink_mon_pid" 2>/dev/null
+  [[ -n "$smart_check_pid" ]] && kill "$smart_check_pid" 2>/dev/null
+  [[ -n "$zpool_check_pid" ]] && kill "$zpool_check_pid" 2>/dev/null
+  [[ -n "$disk_online_check_pid" ]] && kill "$disk_online_check_pid" 2>/dev/null
+  [[ -n "$standby_checker_pid" ]] && kill "$standby_checker_pid" 2>/dev/null
+  rm -rf "$FAULT_DIR"
   exit 0
 }
 
@@ -22,6 +26,10 @@ touch /var/run/ugreen-diskiomon.lock
 # trap exit and remove lockfile
 trap 'exit-ugreen-diskiomon' EXIT INT TERM
 
+# pre-declare associative arrays so config files can populate them
+declare -A COLOR_DISK_HEALTH_PER_DISK
+declare -A NVME_LED_MAP
+
 # use variables from config file (unRAID specific)
 if [[ -f /boot/config/plugins/ugreenleds-driver/settings.cfg ]]; then
   source /boot/config/plugins/ugreenleds-driver/settings.cfg
@@ -32,77 +40,80 @@ if [[ -f /etc/ugreen-leds.conf ]]; then
   source /etc/ugreen-leds.conf
 fi
 
-# led-disk mapping (see https://github.com/miskcoo/ugreen_dx4600_leds_controller/pull/4)
+# led-disk mapping
 MAPPING_METHOD=${MAPPING_METHOD:=ata} # ata, hctl, serial
 led_map=(disk1 disk2 disk3 disk4 disk5 disk6 disk7 disk8)
 
-# hctl, $> lsblk -S -x hctl -o hctl,serial,name 
-# NOTE: It is reported that the order below should be adjusted for each model. 
-#       Please check the disk mapping section in https://github.com/miskcoo/ugreen_dx4600_leds_controller/blob/master/README.md.
 hctl_map=("0:0:0:0" "1:0:0:0" "2:0:0:0" "3:0:0:0" "4:0:0:0" "5:0:0:0" "6:0:0:0" "7:0:0:0")
-# serial number, $> lsblk -S -x hctl -o hctl,serial,name 
 serial_map=(${DISK_SERIAL})
-# ata number, $> ls /sys/block | egrep ata\d
 ata_map=("ata1" "ata2" "ata3" "ata4" "ata5" "ata6" "ata7" "ata8")
 
-if which dmidecode > /dev/null; then
+if which dmidecode > /dev/null 2>&1; then
     product_name=$(dmidecode --string system-product-name)
-    case "${product_name}" in 
+    case "${product_name}" in
         DXP6800*)   # tested on DXP6800 Pro
-            echo "Found UGREEN DXP6800 series" 
+            echo "Found UGREEN DXP6800 series"
             hctl_map=("2:0:0:0" "3:0:0:0" "4:0:0:0" "5:0:0:0" "0:0:0:0" "1:0:0:0")
             ata_map=("ata3" "ata4" "ata5" "ata6" "ata1" "ata2")
             ;;
-        DX4600*)   # tested on DX4600 Pro
-            echo "Found UGREEN DX4600 series" 
+        DX4600*)
+            echo "Found UGREEN DX4600 series"
             ;;
-        DX4700*) 
-            echo "Found UGREEN DX4700 series" 
+        DX4700*)
+            echo "Found UGREEN DX4700 series"
             ;;
-        DXP2800*)   # see issue #19
-            echo "Found UGREEN DXP2800 series" 
+        DXP2800*)
+            echo "Found UGREEN DXP2800 series"
             ;;
-        DXP4800*) 
-            echo "Found UGREEN DXP4800 series" 
+        DXP4800*)
+            echo "Found UGREEN DXP4800 series"
             ;;
-        DXP8800*)  # tested on DXP8800 Plus
-            echo "Found UGREEN DXP8800 series" 
-            # using the default mapping
+        DXP8800*)
+            echo "Found UGREEN DXP8800 series"
             ;;
         *)
             if [[ "${MAPPING_METHOD}" == "hctl" || "${MAPPING_METHOD}" == "ata" ]]; then
-                echo -e "\033[0;31mUsing the default HCTL order. Please check it maps to your disk slots correctly."
-                echo -e "If you confirm that the HCTL order is correct, or find it is different, you can "
-                echo -e "submit an issue to let us know, so we can update the script."
-                echo -e "Please read the disk mapping section in the link below for more details. "
-                echo -e "   https://github.com/miskcoo/ugreen_dx4600_leds_controller/blob/master/README.md\033[0m"
+                echo -e "\033[0;31mUsing the default HCTL/ATA order. Please check it maps to your disk slots correctly.\033[0m"
             fi
             ;;
     esac
 elif [[ "${MAPPING_METHOD}" == "hctl" || "${MAPPING_METHOD}" == "ata" ]]; then
-    echo -e "\033[0;31minstalling the tool `dmidecode` is suggested; otherwise the script cannot detect your device and adjust the hctl/ata_map\033[0m"
-fi 
-declare -A devices
+    echo -e "\033[0;31minstalling dmidecode is suggested; otherwise the script cannot detect your device and adjust hctl/ata_map\033[0m"
+fi
 
-# set monitor SMART information to true by default if not running unRAID
+declare -A devices
+declare -A nvme_devices
+declare -A dev_to_led_map
+declare -A nvme_to_leds_map
+
+# SMART defaults
 if [[ -f /etc/unraid-version ]]; then
     CHECK_SMART=false
 else
     CHECK_SMART=${CHECK_SMART:=true}
 fi
-# polling rate for smartctl. 360 seconds by default
 CHECK_SMART_INTERVAL=${CHECK_SMART_INTERVAL:=360}
-# refresh interval from disk leds
-LED_REFRESH_INTERVAL=${LED_REFRESH_INTERVAL:=0.1}
+CHECK_SMART_NVME=${CHECK_SMART_NVME:=true}
 
-# whether to check zpool health
+# refresh interval for disk leds
+LED_REFRESH_INTERVAL=${LED_REFRESH_INTERVAL:=0.1}
+LED_INVERT=${LED_INVERT:=1}
+
+# zpool health check
 CHECK_ZPOOL=${CHECK_ZPOOL:=false}
-# polling rate for checking zpool health. 5 seconds by default
 CHECK_ZPOOL_INTERVAL=${CHECK_ZPOOL_INTERVAL:=5}
 
-# polling rate for checking disk online. 5 seconds by default
+# disk online check
 CHECK_DISK_ONLINE_INTERVAL=${CHECK_DISK_ONLINE_INTERVAL:=5}
 
+# standby check
+STANDBY_MON_PATH=${STANDBY_MON_PATH:=/usr/bin/ugreen-check-standby}
+STANDBY_CHECK_INTERVAL=${STANDBY_CHECK_INTERVAL:=1}
+
+# blink monitor binary
+BLINK_MON_PATH=${BLINK_MON_PATH:=/usr/bin/ugreen-blink-disk}
+
+# LED colors and brightness
 COLOR_DISK_HEALTH=${COLOR_DISK_HEALTH:="255 255 255"}
 COLOR_DISK_UNAVAIL=${COLOR_DISK_UNAVAIL:="255 0 0"}
 COLOR_DISK_STANDBY=${COLOR_DISK_STANDBY:="0 0 255"}
@@ -110,15 +121,38 @@ COLOR_ZPOOL_FAIL=${COLOR_ZPOOL_FAIL:="255 0 0"}
 COLOR_SMART_FAIL=${COLOR_SMART_FAIL:="255 0 0"}
 BRIGHTNESS_DISK_LEDS=${BRIGHTNESS_DISK_LEDS:="255"}
 
+# NVMe overlay settings
+NVME_MAPPING_METHOD=${NVME_MAPPING_METHOD:=pci}
+COLOR_NVME_ACTIVE=${COLOR_NVME_ACTIVE:="255 100 0"}
+NVME_IO_MIN_SECTORS=${NVME_IO_MIN_SECTORS:=0}
+NVME_HOLD_TICKS=${NVME_HOLD_TICKS:=2}
+HDD_HOLD_TICKS=${HDD_HOLD_TICKS:=1}
+DUAL_BLINK_DARK_GAP=${DUAL_BLINK_DARK_GAP:=0}
 
-{ lsmod | grep ledtrig_oneshot > /dev/null; } || { modprobe -v ledtrig_oneshot && sleep 2; }
+USE_UNIFIED_DAEMON=false
+if [[ -x "${BLINK_MON_PATH}" ]]; then
+    USE_UNIFIED_DAEMON=true
+else
+    { lsmod | grep ledtrig_oneshot > /dev/null; } || { modprobe -v ledtrig_oneshot && sleep 2; }
+fi
 
-function is_disk_healthy_or_standby() {
-    if [[ "$1" == "$2" || "$1" == "$COLOR_DISK_STANDBY" ]]; then
-        return 0  # 0 means successful
-    else
-        return 1
+mkdir -p "$FAULT_DIR"
+rm -f "$FAULT_DIR"/fault_* "$FAULT_DIR/daemon.conf"
+
+function set_led_fault() {
+    local led="$1"
+    local color="$2"
+    if [[ ! -f "$FAULT_DIR/fault_$led" ]]; then
+        echo "$color" > "$FAULT_DIR/fault_$led"
+        if [[ "$USE_UNIFIED_DAEMON" != true ]]; then
+            echo "$color" > "/sys/class/leds/$led/color" 2>/dev/null
+        fi
     fi
+}
+
+function is_led_faulted() {
+    local led="$1"
+    [[ -f "$FAULT_DIR/fault_$led" ]]
 }
 
 function disk_enumerating_string() {
@@ -141,140 +175,185 @@ function disk_enumerating_string() {
 }
 
 function color_disk_health() {
-    DISK=$1
-    COLOR=""
+    local DISK=$1
     if [[ -v COLOR_DISK_HEALTH_PER_DISK[$DISK] ]]; then
-        COLOR=${COLOR_DISK_HEALTH_PER_DISK[${DISK}]}
+        echo "${COLOR_DISK_HEALTH_PER_DISK[$DISK]}"
     else
-        COLOR=$COLOR_DISK_HEALTH
+        echo "$COLOR_DISK_HEALTH"
     fi
-    echo $COLOR
 }
 
-echo Enumerating disks based on $MAPPING_METHOD...
+echo "Enumerating SATA disks based on $MAPPING_METHOD..."
 declare -A dev_map
-while read line
-do
+while read -r line; do
     blk_line=($line)
     key=${blk_line[1]}
     val=${blk_line[0]}
     [[ -z "$key" ]] && continue
     dev_map[${key}]=${val}
-    echo $MAPPING_METHOD ${key} ">>" ${dev_map[${key}]}
+    echo "$MAPPING_METHOD ${key} >> ${dev_map[${key}]}"
 done <<< "$(disk_enumerating_string)"
 
-# initialize LEDs
-declare -A dev_to_led_map
+# Enumerate NVMe devices
+declare -A nvme_key_to_dev
+if [[ "$NVME_MAPPING_METHOD" != "off" && ${#NVME_LED_MAP[@]} -gt 0 ]]; then
+    echo "Enumerating NVMe disks based on $NVME_MAPPING_METHOD..."
+    for blk in /sys/block/nvme*; do
+        [[ -e "$blk" ]] || continue
+        ndev=$(basename "$blk")
+        nkey=""
+        case "$NVME_MAPPING_METHOD" in
+            name)
+                nkey="$ndev"
+                ;;
+            pci)
+                nkey=$(tr -d ' \t\r\n' < "$blk/device/address" 2>/dev/null || true)
+                ;;
+            serial)
+                nkey=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$blk/device/serial" 2>/dev/null || true)
+                ;;
+            *)
+                echo "Unsupported NVME_MAPPING_METHOD: $NVME_MAPPING_METHOD"
+                exit 1
+                ;;
+        esac
+        if [[ -n "$nkey" ]]; then
+            nvme_key_to_dev["$nkey"]="$ndev"
+            echo "nvme ($NVME_MAPPING_METHOD) ${nkey} >> ${ndev}"
+        fi
+    done
+fi
+
+# Initialize LEDs
 for i in "${!led_map[@]}"; do
     led=${led_map[i]}
-    if [[ -d /sys/class/leds/$led ]]; then
-        echo oneshot > /sys/class/leds/$led/trigger
-        echo ${LED_INVERT:=1} > /sys/class/leds/$led/invert
-        echo 100 > /sys/class/leds/$led/delay_on
-        echo 100 > /sys/class/leds/$led/delay_off
-        color_health=$(color_disk_health "$led")
-        echo "$color_health" > /sys/class/leds/$led/color
-        echo "$BRIGHTNESS_DISK_LEDS" > /sys/class/leds/$led/brightness
+    [[ -d "/sys/class/leds/$led" ]] || continue
 
-        # find corresponding device
-        _tmp_str=${MAPPING_METHOD}_map[@]
-        _tmp_arr=(${!_tmp_str})
+    # Resolve SATA device for this LED slot
+    _tmp_str=${MAPPING_METHOD}_map[@]
+    _tmp_arr=(${!_tmp_str})
+    hdd_dev=""
+    if [[ -n "${_tmp_arr[i]}" && -v "dev_map[${_tmp_arr[i]}]" ]]; then
+        cand=${dev_map[${_tmp_arr[i]}]}
+        if [[ -f "/sys/class/block/${cand}/stat" ]]; then
+            hdd_dev="$cand"
+            devices[$led]="$hdd_dev"
+            dev_to_led_map[$hdd_dev]="$led"
+        fi
+    fi
 
-        if [[ -v "dev_map[${_tmp_arr[i]}]" ]]; then
-            dev=${dev_map[${_tmp_arr[i]}]}
-
-            if [[ -f /sys/class/block/${dev}/stat ]]; then
-                devices[$led]=${dev}
-                dev_to_led_map[$dev]=$led
+    # Resolve optional NVMe device(s) mapped to this LED
+    resolved_nvmes=""
+    if [[ "$NVME_MAPPING_METHOD" != "off" && -v "NVME_LED_MAP[$led]" && -n "${NVME_LED_MAP[$led]}" ]]; then
+        IFS=',' read -ra nvme_tokens <<< "${NVME_LED_MAP[$led]}"
+        for tok in "${nvme_tokens[@]}"; do
+            tok=$(echo "$tok" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            [[ -z "$tok" ]] && continue
+            ndev=""
+            if [[ -v "nvme_key_to_dev[$tok]" ]]; then
+                ndev="${nvme_key_to_dev[$tok]}"
+            elif [[ "$NVME_MAPPING_METHOD" == "pci" && -v "nvme_key_to_dev[0000:$tok]" ]]; then
+                ndev="${nvme_key_to_dev[0000:$tok]}"
+            fi
+            if [[ -n "$ndev" && -f "/sys/class/block/${ndev}/stat" ]]; then
+                resolved_nvmes="${resolved_nvmes:+${resolved_nvmes},}${ndev}"
+                nvme_to_leds_map[$ndev]="${nvme_to_leds_map[$ndev]:+${nvme_to_leds_map[$ndev]} }${led}"
             else
-                # turn off the led if no disk installed on this slot
-                echo 0 > /sys/class/leds/$led/brightness
-                echo none > /sys/class/leds/$led/trigger
+                echo "Warning: NVMe mapping '$tok' for $led not found"
+            fi
+        done
+        if [[ -n "$resolved_nvmes" ]]; then
+            nvme_devices[$led]="$resolved_nvmes"
+            echo "Mapped NVMe ${resolved_nvmes} >> LED:${led}"
+        fi
+    fi
+
+    if [[ -n "$hdd_dev" || -n "$resolved_nvmes" ]]; then
+        color_health=$(color_disk_health "$led")
+        if [[ "$USE_UNIFIED_DAEMON" == true ]]; then
+            echo none > "/sys/class/leds/$led/trigger"
+            echo "$color_health" > "/sys/class/leds/$led/color"
+            if [[ -n "$hdd_dev" && "$LED_INVERT" != "0" ]]; then
+                echo "$BRIGHTNESS_DISK_LEDS" > "/sys/class/leds/$led/brightness"
+            else
+                echo 0 > "/sys/class/leds/$led/brightness"
             fi
         else
-            # turn off the led if no disk installed on this slot
-            echo 0 > /sys/class/leds/$led/brightness
-            echo none > /sys/class/leds/$led/trigger
+            echo oneshot > "/sys/class/leds/$led/trigger"
+            echo "$LED_INVERT" > "/sys/class/leds/$led/invert"
+            echo 100 > "/sys/class/leds/$led/delay_on"
+            echo 100 > "/sys/class/leds/$led/delay_off"
+            echo "$color_health" > "/sys/class/leds/$led/color"
+            echo "$BRIGHTNESS_DISK_LEDS" > "/sys/class/leds/$led/brightness"
         fi
+    else
+        echo 0 > "/sys/class/leds/$led/brightness"
+        echo none > "/sys/class/leds/$led/trigger"
     fi
 done
 
-# early exit if all bays are empty
-if [[ ${#devices[@]} -eq 0 ]]; then
-    echo "No ATA disk devices found in bays, disk LED monitoring disabled."
+# Early exit if nothing is mapped
+if [[ ${#devices[@]} -eq 0 && ${#nvme_devices[@]} -eq 0 ]]; then
+    echo "No SATA or NVMe disk devices mapped, disk LED monitoring disabled."
     exit 0
 fi
 
-# construct zpool device mapping
+# Construct zpool device mapping (SATA + NVMe)
 declare -A zpool_ledmap
 if [ "$CHECK_ZPOOL" = true ]; then
-    echo Enumerating zpool devices...
-    while read line
-    do
+    echo "Enumerating zpool devices..."
+    while read -r line; do
+        [[ -z "$line" ]] && continue
         zpool_dev_line=($line)
         zpool_dev_name=${zpool_dev_line[0]}
-        zpool_scsi_dev_name="unknown"
-        # zpool_dev_state=${zpool_dev_line[1]}
+        zpool_blk_name="unknown"
         case "$zpool_dev_name" in
             sd*)
-                # remove the trailing partition number
-                zpool_scsi_dev_name=$(echo $zpool_dev_name | sed 's/[0-9]*$//')
+                zpool_blk_name=$(echo "$zpool_dev_name" | sed 's/[0-9]*$//')
+                ;;
+            nvme*p[0-9]*)
+                zpool_blk_name=$(echo "$zpool_dev_name" | sed 's/p[0-9]\+$//')
+                ;;
+            nvme*)
+                zpool_blk_name="$zpool_dev_name"
                 ;;
             dm*)
-                # find the underlying block device of the encrypted device
-                dm_slaves=($(ls /sys/block/${zpool_dev_name}/slaves))
-                zpool_scsi_dev_name=${dm_slaves[0]}
+                dm_slaves=($(ls "/sys/block/${zpool_dev_name}/slaves" 2>/dev/null))
+                zpool_blk_name=${dm_slaves[0]}
                 ;;
             *)
-                echo Unsupported zpool device type ${zpool_dev_name}.
+                echo "Unsupported zpool device type ${zpool_dev_name}."
                 ;;
         esac
 
-        # if the detected scsi device can be found in the mapping array
-        #echo zpool $zpool_dev_name ">>" $zpool_scsi_dev_name ">>" ${dev_to_led_map[${zpool_scsi_dev_name}]}
-        if [[ -v "dev_to_led_map[${zpool_scsi_dev_name}]" ]]; then
-            zpool_ledmap[$zpool_dev_name]=${dev_to_led_map[${zpool_scsi_dev_name}]}
-            echo "zpool device" $zpool_dev_name ">>" $zpool_scsi_dev_name ">> LED:"${zpool_ledmap[$zpool_dev_name]}
+        if [[ -v "dev_to_led_map[${zpool_blk_name}]" ]]; then
+            zpool_ledmap[$zpool_dev_name]="${dev_to_led_map[${zpool_blk_name}]}"
+            echo "zpool device $zpool_dev_name >> $zpool_blk_name >> LED:${zpool_ledmap[$zpool_dev_name]}"
+        elif [[ -v "nvme_to_leds_map[${zpool_blk_name}]" ]]; then
+            zpool_ledmap[$zpool_dev_name]="${nvme_to_leds_map[${zpool_blk_name}]}"
+            echo "zpool device $zpool_dev_name >> $zpool_blk_name >> LED:${zpool_ledmap[$zpool_dev_name]}"
         fi
-    done <<< "$(zpool status -L | egrep ^\\s*\(sd\|dm\))"
+    done <<< "$(zpool status -L | grep -E '^\s*(sd|dm|nvme)')"
 
     function zpool_check_loop() {
         while true; do
-            while read line
-            do
+            while read -r line; do
+                [[ -z "$line" ]] && continue
                 zpool_dev_line=($line)
                 zpool_dev_name=${zpool_dev_line[0]}
                 zpool_dev_state=${zpool_dev_line[1]}
 
-                # TODO: do something if the pool is unhealthy?
-
-                if [[ -v "zpool_ledmap[${zpool_dev_name}]" ]]; then
-                    led=${zpool_ledmap[$zpool_dev_name]}
-                    led_color=$(cat /sys/class/leds/$led/color)
-                    color_health=$(color_disk_health "$led")
-
-                    if ! is_disk_healthy_or_standby "$led_color" "$color_health"; then
-                        continue;
-                    fi
-
-                    if [[ "${zpool_dev_state}" != "ONLINE" ]]; then
-                        echo "$COLOR_ZPOOL_FAIL" > /sys/class/leds/$led/color
-                        echo Disk failure detected on /dev/$zpool_dev_name at $(date +%Y-%m-%d' '%H:%M:%S)
-                    fi
-
-                    # ==== To recover from an error, you should restart the script ====
-                    ## case "${zpool_dev_state}" in
-                    ##     ONLINE)
-                    ##         # echo "$color_health" > /sys/class/leds/$led/color
-                    ##         ;;
-                    ##     *)
-                    ##         echo "255 0 0" > /sys/class/leds/$led/color
-                    ##         ;;
-                    ## esac
+                if [[ -v "zpool_ledmap[${zpool_dev_name}]" && "${zpool_dev_state}" != "ONLINE" ]]; then
+                    for led in ${zpool_ledmap[$zpool_dev_name]}; do
+                        if ! is_led_faulted "$led"; then
+                            set_led_fault "$led" "$COLOR_ZPOOL_FAIL"
+                            echo "ZFS failure detected on /dev/$zpool_dev_name (LED $led) at $(date +%Y-%m-%d' '%H:%M:%S)"
+                        fi
+                    done
                 fi
-            done <<< "$(zpool status -L | egrep ^\\s*\(sd\|dm\))"
+            done <<< "$(zpool status -L | grep -E '^\s*(sd|dm|nvme)')"
 
-            sleep ${CHECK_ZPOOL_INTERVAL}s
+            sleep "${CHECK_ZPOOL_INTERVAL}s"
         done
     }
 
@@ -282,111 +361,136 @@ if [ "$CHECK_ZPOOL" = true ]; then
     zpool_check_pid=$!
 fi
 
-# check disk health if enabled
+# Check disk SMART health if enabled
 if [ "$CHECK_SMART" = true ]; then
 (
     while true; do
         for led in "${!devices[@]}"; do
-
-            led_color=$(cat /sys/class/leds/$led/color)
-            color_health=$(color_disk_health "$led")
-            if ! is_disk_healthy_or_standby "$led_color" "$color_health"; then
-                continue;
-            fi
-
+            is_led_faulted "$led" && continue
             dev=${devices[$led]}
-
-            # read the smart status return code, but ignore if the drive is on standby
-            /usr/sbin/smartctl -H /dev/${dev} -n standby,0 &> /dev/null
+            /usr/sbin/smartctl -H "/dev/${dev}" -n standby,0 &> /dev/null
             RET=$?
-
-            # check return code for critical errors (any bit set except bit 5)
-            # possible return bits set: https://invent.kde.org/system/kpmcore/-/merge_requests/28
-            if (( $RET & ~32 )); then
-                echo "$COLOR_SMART_FAIL" > /sys/class/leds/$led/color
-                echo Disk failure detected on /dev/$dev at $(date +%Y-%m-%d' '%H:%M:%S)
-                continue
+            if (( RET & ~32 )); then
+                set_led_fault "$led" "$COLOR_SMART_FAIL"
+                echo "SMART failure detected on /dev/$dev (LED $led) at $(date +%Y-%m-%d' '%H:%M:%S)"
             fi
         done
-        sleep ${CHECK_SMART_INTERVAL}s
+
+        if [ "$CHECK_SMART_NVME" = true ]; then
+            for ndev in "${!nvme_to_leds_map[@]}"; do
+                /usr/sbin/smartctl -H "/dev/${ndev}" &> /dev/null
+                RET=$?
+                if (( RET & ~32 )); then
+                    for led in ${nvme_to_leds_map[$ndev]}; do
+                        if ! is_led_faulted "$led"; then
+                            set_led_fault "$led" "$COLOR_SMART_FAIL"
+                            echo "SMART failure detected on /dev/$ndev (LED $led) at $(date +%Y-%m-%d' '%H:%M:%S)"
+                        fi
+                    done
+                fi
+            done
+        fi
+
+        sleep "${CHECK_SMART_INTERVAL}s"
     done
 ) &
 smart_check_pid=$!
 fi
 
-# check disk online status
+# Check disk online status
 (
     while true; do
         for led in "${!devices[@]}"; do
+            is_led_faulted "$led" && continue
             dev=${devices[$led]}
-
-            led_color=$(cat /sys/class/leds/$led/color)
-            color_health=$(color_disk_health "$led")
-            if ! is_disk_healthy_or_standby "$led_color" "$color_health"; then
-                continue;
-            fi
-
-            if [[ ! -f /sys/class/block/${dev}/stat ]]; then
-                echo "$COLOR_DISK_UNAVAIL" > /sys/class/leds/$led/color 2>/dev/null
-                echo Disk /dev/$dev went offline at $(date +%Y-%m-%d' '%H:%M:%S)
-                continue
+            if [[ ! -f "/sys/class/block/${dev}/stat" ]]; then
+                set_led_fault "$led" "$COLOR_DISK_UNAVAIL"
+                echo "Disk /dev/$dev went offline (LED $led) at $(date +%Y-%m-%d' '%H:%M:%S)"
             fi
         done
-        sleep ${CHECK_DISK_ONLINE_INTERVAL}s
+
+        for ndev in "${!nvme_to_leds_map[@]}"; do
+            if [[ ! -f "/sys/class/block/${ndev}/stat" ]]; then
+                for led in ${nvme_to_leds_map[$ndev]}; do
+                    if ! is_led_faulted "$led"; then
+                        set_led_fault "$led" "$COLOR_DISK_UNAVAIL"
+                        echo "NVMe /dev/$ndev went offline (LED $led) at $(date +%Y-%m-%d' '%H:%M:%S)"
+                    fi
+                done
+            fi
+        done
+
+        sleep "${CHECK_DISK_ONLINE_INTERVAL}s"
     done
 ) &
 disk_online_check_pid=$!
 
+if [[ "$USE_UNIFIED_DAEMON" == true ]]; then
+    refresh_ms=$(awk -v s="$LED_REFRESH_INTERVAL" 'BEGIN { v = int(s * 1000 + 0.5); if (v < 20) v = 20; print v }')
+    DAEMON_CONF="$FAULT_DIR/daemon.conf"
 
-function disk_health_parameters() {
-    disk_health_colors=""
-    for i in "${!led_map[@]}"; do
-        led=${led_map[i]}
-        if [[ -v devices[$led] ]]; then
-            color_health=$(color_disk_health "$led")
-            disk_health_colors="${disk_health_colors}$color_health,"
-        fi
-    done
-    disk_health_colors=${disk_health_colors%,}
-    echo $disk_health_colors
-}
+    {
+        echo "refresh_ms=${refresh_ms}"
+        echo "standby_check_s=${STANDBY_CHECK_INTERVAL}"
+        echo "invert=${LED_INVERT}"
+        echo "brightness=${BRIGHTNESS_DISK_LEDS}"
+        echo "standby_color=${COLOR_DISK_STANDBY}"
+        echo "nvme_active_color=${COLOR_NVME_ACTIVE}"
+        echo "nvme_min_sectors=${NVME_IO_MIN_SECTORS}"
+        echo "nvme_hold_ticks=${NVME_HOLD_TICKS}"
+        echo "hdd_hold_ticks=${HDD_HOLD_TICKS}"
+        echo "dual_dark_gap=${DUAL_BLINK_DARK_GAP}"
+        echo "fault_dir=${FAULT_DIR}"
+        for led in "${led_map[@]}"; do
+            hdd_dev="${devices[$led]:-}"
+            ndevs="${nvme_devices[$led]:-}"
+            if [[ -n "$hdd_dev" || -n "$ndevs" ]]; then
+                color_health=$(color_disk_health "$led")
+                echo "led=${led}|${hdd_dev}|${ndevs}|${color_health}"
+            fi
+        done
+    } > "$DAEMON_CONF"
 
-diskiomon_parameters() {
-    for led in "${!devices[@]}"; do
-        echo ${devices[$led]} $led
-    done
-}
-
-# monitor disk standby modes
-STANDBY_MON_PATH=${STANDBY_MON_PATH:=/usr/bin/ugreen-check-standby}
-STANDBY_CHECK_INTERVAL=${STANDBY_CHECK_INTERVAL:=1}
-if [ -f "${STANDBY_MON_PATH}" ]; then
-    ${STANDBY_MON_PATH} ${STANDBY_CHECK_INTERVAL} "${COLOR_DISK_STANDBY}" "$(disk_health_parameters)" $(diskiomon_parameters) &
-    standby_checker_pid=$!
-fi
-
-# monitor disk activities
-BLINK_MON_PATH=${BLINK_MON_PATH:=/usr/bin/ugreen-blink-disk}
-if [ -f "${BLINK_MON_PATH}" ]; then
-
-    ${BLINK_MON_PATH} ${LED_REFRESH_INTERVAL} $(diskiomon_parameters)
-
+    "${BLINK_MON_PATH}" --config "$DAEMON_CONF" &
+    blink_mon_pid=$!
+    wait "$blink_mon_pid"
 else
+    # Legacy fallback when ugreen-blink-disk is not compiled (SATA only)
+    echo "Warning: ${BLINK_MON_PATH} not found; running legacy bash fallback (NVMe overlay disabled)."
+
+    function disk_health_parameters() {
+        local disk_health_colors=""
+        for led in "${led_map[@]}"; do
+            if [[ -v devices[$led] ]]; then
+                color_health=$(color_disk_health "$led")
+                disk_health_colors="${disk_health_colors}${color_health},"
+            fi
+        done
+        echo "${disk_health_colors%,}"
+    }
+
+    function diskiomon_parameters() {
+        for led in "${led_map[@]}"; do
+            if [[ -v devices[$led] ]]; then
+                echo "${devices[$led]}" "$led"
+            fi
+        done
+    }
+
+    if [[ -x "${STANDBY_MON_PATH}" && ${#devices[@]} -gt 0 ]]; then
+        "${STANDBY_MON_PATH}" "${STANDBY_CHECK_INTERVAL}" "${COLOR_DISK_STANDBY}" "$(disk_health_parameters)" $(diskiomon_parameters) &
+        standby_checker_pid=$!
+    fi
+
     declare -A diskio_data_rw
     while true; do
         for led in "${!devices[@]}"; do
-
-            # if $dev does not exist, diskio_new_rw="", which will be safe
-            diskio_new_rw="$(cat /sys/block/${devices[$led]}/stat 2>/dev/null)"
-
+            diskio_new_rw="$(cat "/sys/block/${devices[$led]}/stat" 2>/dev/null)"
             if [ "${diskio_data_rw[$led]}" != "${diskio_new_rw}" ]; then
-                echo 1 > /sys/class/leds/$led/shot
+                echo 1 > "/sys/class/leds/$led/shot"
             fi
-
             diskio_data_rw[$led]=$diskio_new_rw
         done
-
-        sleep ${LED_REFRESH_INTERVAL}s
-
+        sleep "${LED_REFRESH_INTERVAL}s"
     done
 fi

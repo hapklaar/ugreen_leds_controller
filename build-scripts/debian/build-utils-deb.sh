@@ -63,7 +63,7 @@ cp scripts/ugreen-leds.conf $pkgname/etc/ugreen-leds.conf.default
 cp scripts/ugreen-leds.conf $pkgname/etc/ugreen-leds.conf
 
 # Compile disk activities monitor
-g++ -std=c++17 -O2 scripts/blink-disk.cpp -o ugreen-blink-disk
+g++ -std=c++17 -O2 -pthread scripts/blink-disk.cpp -o ugreen-blink-disk
 cp ugreen-blink-disk $pkgname/usr/bin/
 chmod +x $pkgname/usr/bin/ugreen-blink-disk
 
